@@ -233,4 +233,151 @@ inline cudaError_t launch_pcie34_unpack_q8(
     return cudaGetLastError();
 }
 
+// -----------------------------------------------------------------------------
+// N-GPU (2, 3, 4, 8+ GPUs) Ring & All-Pairs Pseudo-PCIe 4.0 Transfer Fabric
+// -----------------------------------------------------------------------------
+
+enum class WireMode : uint8_t {
+    RawFP32 = 0,
+    BF16_2x = 1,
+    Q8_3_76x = 2,
+};
+
+struct MultiGpuLinkInfo {
+    int src_dev = 0;
+    int dst_dev = 0;
+    bool native_p2p = false;
+};
+
+/// Bounds-checked, RAII-safe N-GPU (2..N GPUs) hop transfer using BF16 (2.0x) or Q8_0 (3.76x)
+/// wire conversion. Uses native cudaMemcpyPeerAsync when NVLink/PCIe P2P is available,
+/// falling back cleanly to portable pinned-host staging on Windows WDDM / mixed-arch topologies.
+inline cudaError_t transfer_ngpu_wire_sync(
+    int src_dev,
+    int dst_dev,
+    const float* d_src_fp32,
+    float* d_dst_fp32,
+    size_t count,
+    WireMode mode,
+    bool* used_native_p2p = nullptr) noexcept {
+    if (count == 0) return cudaSuccess;
+    if (d_src_fp32 == nullptr || d_dst_fp32 == nullptr ||
+        count > (std::numeric_limits<size_t>::max() / sizeof(float))) {
+        return cudaErrorInvalidValue;
+    }
+    int ndev = 0;
+    cudaError_t err = cudaGetDeviceCount(&ndev);
+    if (err != cudaSuccess || src_dev < 0 || dst_dev < 0 || src_dev >= ndev || dst_dev >= ndev) {
+        return cudaErrorInvalidDevice;
+    }
+    if (src_dev == dst_dev) {
+        if (used_native_p2p) *used_native_p2p = true;
+        err = cudaSetDevice(src_dev);
+        if (err != cudaSuccess) return err;
+        return cudaMemcpy(d_dst_fp32, d_src_fp32, count * sizeof(float), cudaMemcpyDeviceToDevice);
+    }
+
+    int can_p2p = 0;
+    (void) cudaDeviceCanAccessPeer(&can_p2p, dst_dev, src_dev);
+    const bool native_p2p = (can_p2p != 0);
+    if (used_native_p2p) *used_native_p2p = native_p2p;
+
+    const size_t raw_bytes = count * sizeof(float);
+    const size_t wire_bytes = (mode == WireMode::BF16_2x)
+        ? (count * sizeof(uint16_t))
+        : (mode == WireMode::Q8_3_76x
+               ? (((count + 31u) / 32u) * sizeof(HakuaQ8WireBlock))
+               : raw_bytes);
+
+    void* d_src_wire = nullptr;
+    void* d_dst_wire = nullptr;
+    void* h_stage = nullptr;
+    cudaStream_t s_src = nullptr;
+    cudaStream_t s_dst = nullptr;
+
+    auto cleanup = [&]() noexcept {
+        if (h_stage) (void) cudaFreeHost(h_stage);
+        if (d_src_wire) { (void) cudaSetDevice(src_dev); (void) cudaFree(d_src_wire); }
+        if (d_dst_wire) { (void) cudaSetDevice(dst_dev); (void) cudaFree(d_dst_wire); }
+        if (s_src) { (void) cudaSetDevice(src_dev); (void) cudaStreamDestroy(s_src); }
+        if (s_dst) { (void) cudaSetDevice(dst_dev); (void) cudaStreamDestroy(s_dst); }
+    };
+
+    if ((err = cudaSetDevice(src_dev)) != cudaSuccess ||
+        (err = cudaStreamCreateWithFlags(&s_src, cudaStreamNonBlocking)) != cudaSuccess) {
+        cleanup();
+        return err;
+    }
+    if ((err = cudaSetDevice(dst_dev)) != cudaSuccess ||
+        (err = cudaStreamCreateWithFlags(&s_dst, cudaStreamNonBlocking)) != cudaSuccess) {
+        cleanup();
+        return err;
+    }
+
+    if (mode != WireMode::RawFP32) {
+        if ((err = cudaSetDevice(src_dev)) != cudaSuccess ||
+            (err = cudaMalloc(&d_src_wire, wire_bytes)) != cudaSuccess ||
+            (err = cudaSetDevice(dst_dev)) != cudaSuccess ||
+            (err = cudaMalloc(&d_dst_wire, wire_bytes)) != cudaSuccess) {
+            cleanup();
+            return err;
+        }
+        (void) cudaSetDevice(src_dev);
+        if (mode == WireMode::BF16_2x) {
+            err = launch_pcie34_pack_bf16(d_src_fp32, static_cast<uint16_t*>(d_src_wire), count, s_src);
+        } else {
+            err = launch_pcie34_pack_q8(d_src_fp32, static_cast<HakuaQ8WireBlock*>(d_src_wire), count, s_src);
+        }
+        if (err != cudaSuccess) { cleanup(); return err; }
+    }
+
+    const void* tx_ptr = (mode == WireMode::RawFP32) ? static_cast<const void*>(d_src_fp32) : d_src_wire;
+    void* rx_ptr = (mode == WireMode::RawFP32) ? static_cast<void*>(d_dst_fp32) : d_dst_wire;
+
+    if (native_p2p) {
+        if ((err = cudaSetDevice(src_dev)) != cudaSuccess || (err = cudaStreamSynchronize(s_src)) != cudaSuccess) {
+            cleanup();
+            return err;
+        }
+        if ((err = cudaSetDevice(dst_dev)) != cudaSuccess ||
+            (err = cudaMemcpyPeerAsync(rx_ptr, dst_dev, tx_ptr, src_dev, wire_bytes, s_dst)) != cudaSuccess) {
+            cleanup();
+            return err;
+        }
+    } else {
+        if ((err = cudaHostAlloc(&h_stage, wire_bytes, cudaHostAllocPortable)) != cudaSuccess) {
+            cleanup();
+            return err;
+        }
+        if ((err = cudaSetDevice(src_dev)) != cudaSuccess ||
+            (err = cudaMemcpyAsync(h_stage, tx_ptr, wire_bytes, cudaMemcpyDeviceToHost, s_src)) != cudaSuccess ||
+            (err = cudaStreamSynchronize(s_src)) != cudaSuccess) {
+            cleanup();
+            return err;
+        }
+        if ((err = cudaSetDevice(dst_dev)) != cudaSuccess ||
+            (err = cudaMemcpyAsync(rx_ptr, h_stage, wire_bytes, cudaMemcpyHostToDevice, s_dst)) != cudaSuccess) {
+            cleanup();
+            return err;
+        }
+    }
+
+    if (mode != WireMode::RawFP32) {
+        (void) cudaSetDevice(dst_dev);
+        if (mode == WireMode::BF16_2x) {
+            err = launch_pcie34_unpack_bf16(static_cast<const uint16_t*>(d_dst_wire), d_dst_fp32, count, s_dst);
+        } else {
+            err = launch_pcie34_unpack_q8(static_cast<const HakuaQ8WireBlock*>(d_dst_wire), d_dst_fp32, count, s_dst);
+        }
+        if (err != cudaSuccess) { cleanup(); return err; }
+    }
+
+    if ((err = cudaSetDevice(dst_dev)) != cudaSuccess || (err = cudaStreamSynchronize(s_dst)) != cudaSuccess) {
+        cleanup();
+        return err;
+    }
+    cleanup();
+    return cudaSuccess;
+}
+
 }  // namespace hakua::compat

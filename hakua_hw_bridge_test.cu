@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -254,6 +255,46 @@ bool test_pcie34_gpu_and_security(bool boot_check) {
     }
     std::printf("[PCIe 3->4] Raw=%.2f GB/s | BF16=%.2f GB/s (%.2fx, err=%.4f) | Q8_0=%.2f GB/s (%.2fx, err=%.4f)\n",
                 gbps_raw, gbps_bf16, gbps_bf16 / gbps_raw, err_bf16, gbps_q8, gbps_q8 / gbps_raw, err_q8);
+
+    // N-GPU Ring test across ALL visible GPUs (GPU 0 -> GPU 1 -> ... -> GPU N-1 -> GPU 0)
+    if (ndev >= 2) {
+        constexpr size_t RN = 65536u;
+        std::vector<float> ring_in(RN), ring_out(RN, 0.0f);
+        for (size_t i = 0; i < RN; ++i) ring_in[i] = std::cos(static_cast<float>(i) * 0.002f);
+        std::vector<std::unique_ptr<ScopedDeviceBuf<float>>> ring_bufs;
+        ring_bufs.reserve(static_cast<size_t>(ndev));
+        for (int g = 0; g < ndev; ++g) ring_bufs.push_back(std::make_unique<ScopedDeviceBuf<float>>(g, RN));
+        bool ring_ok = true;
+        for (int g = 0; g < ndev; ++g) {
+            if (!ring_bufs[static_cast<size_t>(g)]->ptr) ring_ok = false;
+        }
+        if (ring_ok) {
+            cudaSetDevice(0);
+            cudaMemcpy(ring_bufs[0]->ptr, ring_in.data(), RN * sizeof(float), cudaMemcpyHostToDevice);
+            for (int g = 0; g < ndev; ++g) {
+                const int nxt = (g + 1) % ndev;
+                bool p2p = false;
+                if (hakua::compat::transfer_ngpu_wire_sync(
+                        g, nxt, ring_bufs[static_cast<size_t>(g)]->ptr, ring_bufs[static_cast<size_t>(nxt)]->ptr,
+                        RN, hakua::compat::WireMode::BF16_2x, &p2p) != cudaSuccess) {
+                    ring_ok = false;
+                    break;
+                }
+            }
+            if (ring_ok) {
+                cudaSetDevice(0);
+                cudaMemcpy(ring_out.data(), ring_bufs[0]->ptr, RN * sizeof(float), cudaMemcpyDeviceToHost);
+                double ring_err = 0.0;
+                for (size_t i = 0; i < RN; ++i) {
+                    ring_err = std::fmax(ring_err, std::fabs(static_cast<double>(ring_out[i] - ring_in[i])));
+                }
+                ring_ok = (ring_err < 0.02);
+                std::printf("[PCIe 3->4] %d-GPU Ring (0->...->%d->0, BF16 2x wire): max_abs_err=%.4f (%s)\n",
+                            ndev, ndev - 1, ring_err, ring_ok ? "PASS" : "FAIL");
+            }
+        }
+        if (!ring_ok) return false;
+    }
     return (err_bf16 < 0.05) && (err_q8 < 0.05);
 }
 
